@@ -35,6 +35,7 @@ import std;
 #    include <atomic>
 #    include <functional>
 #    include <optional>
+#    include <stop_token>
 #    include <string>
 #    include <system_error>
 #    include <tuple>
@@ -1250,7 +1251,87 @@ namespace
     CHECK(sum == 10);
   }
 
-  // TODO: add tests for stop token support in task
+  struct stop_state
+  {
+    bool possible;
+    bool requested;
+  };
+
+  auto read_stop_state() -> ex::task<stop_state>
+  {
+    auto token = co_await ex::read_env(ex::get_stop_token);
+    co_return stop_state{token.stop_possible(), token.stop_requested()};
+  }
+
+  auto read_stop_state_of_child() -> ex::task<stop_state>
+  {
+    co_return co_await read_stop_state();
+  }
+
+  TEST_CASE("task reports stop_possible() == false under sync_wait", "[types][task]")
+  {
+    auto [state] = ex::sync_wait(read_stop_state()).value();
+    CHECK_FALSE(state.possible);
+    CHECK_FALSE(state.requested);
+  }
+
+  TEST_CASE("task reports stop_possible() == false under an unstoppable receiver", "[types][task]")
+  {
+    auto [state] = ex::sync_wait(read_stop_state() | ex::unstoppable).value();
+    CHECK_FALSE(state.possible);
+    CHECK_FALSE(state.requested);
+  }
+
+  TEST_CASE("task co_awaited under an unstoppable parent reports stop_possible() == false",
+            "[types][task]")
+  {
+    auto [state] = ex::sync_wait(read_stop_state_of_child() | ex::unstoppable).value();
+    CHECK_FALSE(state.possible);
+  }
+
+#  if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
+  TEST_CASE("task reports stop_possible() == false when the receiver's token is disengaged",
+            "[types][task]")
+  {
+    auto env     = ex::prop{ex::get_stop_token, std::stop_token{}};
+    auto [state] = ex::sync_wait(read_stop_state() | ex::write_env(env)).value();
+    CHECK_FALSE(state.possible);
+  }
+
+  TEST_CASE("task forwards a stop request from a receiver token of a different type",
+            "[types][task]")
+  {
+    std::stop_source source;
+    auto             env = ex::prop{ex::get_stop_token, source.get_token()};
+
+    auto [before] = ex::sync_wait(read_stop_state() | ex::write_env(env)).value();
+    CHECK(before.possible);
+    CHECK_FALSE(before.requested);
+
+    source.request_stop();
+    auto [after] = ex::sync_wait(read_stop_state_of_child() | ex::write_env(env)).value();
+    CHECK(after.possible);
+    CHECK(after.requested);
+  }
+
+  auto read_stop_state_after_request(std::stop_source &source) -> ex::task<stop_state>
+  {
+    auto token = co_await ex::read_env(ex::get_stop_token);
+    source.request_stop();
+    co_return stop_state{token.stop_possible(), token.stop_requested()};
+  }
+
+  TEST_CASE("task forwards a stop request made while it is running", "[types][task]")
+  {
+    std::stop_source source;
+    auto             env = ex::prop{ex::get_stop_token, source.get_token()};
+
+    auto [state] =
+      ex::sync_wait(read_stop_state_after_request(source) | ex::write_env(env)).value();
+    CHECK(state.possible);
+    CHECK(state.requested);
+  }
+#  endif
 
 }  // anonymous namespace
 

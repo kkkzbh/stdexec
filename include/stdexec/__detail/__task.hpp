@@ -284,7 +284,7 @@ namespace STDEXEC
     struct __stop_callback_box
     {
       void __register_callback(__ignore, __ignore) noexcept {}
-      void __reset_callback() noexcept {}
+      void __reset_callback(__ignore) noexcept {}
     };
 
     template <class _StopSource, __not_same_as<__stop_source_token_t<_StopSource>> _StopToken>
@@ -300,16 +300,32 @@ namespace STDEXEC
       {
         static_assert(__std::constructible_from<__stop_callback_t, _StopToken, _StopSource&>);
         static_assert(__same_as<_StopToken, stop_token_of_t<_Env>>);
-        __cb_.__construct(get_stop_token(__env), __var::__get<0>(__stop));
+        if (__stop.index() == 0)
+        {
+          __cb_.__construct(get_stop_token(__env), __var::__get<0>(__stop));
+        }
       }
 
-      void __reset_callback() noexcept
+      void __reset_callback(__stop_variant_t& __stop) noexcept
       {
-        __cb_.__destroy();
+        if (__stop.index() == 0)
+        {
+          __cb_.__destroy();
+        }
       }
 
       __manual_lifetime<__stop_callback_t> __cb_;
     };
+
+    // For these stop token types, a default-constructed token is disengaged, so
+    // the task can hand one out when the parent's stop token cannot be stopped.
+    template <class _StopToken>
+    inline constexpr bool __disengaged_by_default = __same_as<_StopToken, inplace_stop_token>;
+
+#    if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
+    template <>
+    inline constexpr bool __disengaged_by_default<std::stop_token> = true;
+#    endif
 
     template <class _Env, class _StopSource>
     using __stop_callback_box_t = __stop_callback_box<_StopSource, stop_token_of_t<_Env>>;
@@ -568,7 +584,21 @@ namespace STDEXEC
         // the receiver's stop token and the task's stop token:
         if constexpr (__not_same_as<stop_token_type, stop_token_of_t<_ParentEnv>>)
         {
-          __promise.__stop_.template emplace<0>();
+          if constexpr (__task::__disengaged_by_default<stop_token_type>)
+          {
+            if (!get_stop_token(__parent_env).stop_possible())
+            {
+              __promise.__stop_.template emplace<1>();
+            }
+            else
+            {
+              __promise.__stop_.template emplace<0>();
+            }
+          }
+          else
+          {
+            __promise.__stop_.template emplace<0>();
+          }
         }
         else
         {
@@ -659,14 +689,14 @@ namespace STDEXEC
         {
           return STDEXEC::__coroutine_unhandled_stopped(this->__handle());
         }
-        this->__reset_callback();
+        this->__reset_callback(this->__handle().promise().__stop_);
         return this->__continuation_;
       }
 
       [[nodiscard]]
       auto __canceled() noexcept -> __std::coroutine_handle<> final
       {
-        this->__reset_callback();
+        this->__reset_callback(this->__handle().promise().__stop_);
         auto&      __parent = this->__continuation_.promise();
         auto const __coro   = std::exchange(this->__task_.__coro_, {});
         STDEXEC::__coroutine_destroy_nothrow(__coro);
@@ -733,7 +763,7 @@ namespace STDEXEC
       auto __completed() noexcept -> __std::coroutine_handle<> final
       {
         // Destroy the stop callback before completing the receiver:
-        this->__reset_callback();
+        this->__reset_callback(this->__handle().promise().__stop_);
         if (this->__stopped_)
         {
           // The task completed with with_stopped: destroy the coroutine and
@@ -780,7 +810,7 @@ namespace STDEXEC
       {
         // The task was stopped while awaiting a child operation. Destroy the
         // coroutine and report the stopped completion to the receiver.
-        this->__reset_callback();
+        this->__reset_callback(this->__handle().promise().__stop_);
         auto const __coro = std::exchange(this->__task_.__coro_, {});
         STDEXEC::__coroutine_destroy_nothrow(__coro);
         STDEXEC::set_stopped(static_cast<_Receiver&&>(__rcvr_));
